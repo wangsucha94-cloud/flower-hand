@@ -1,0 +1,488 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>꽃 — 손으로 피우는 꽃</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+  body {
+    color: #fff;
+    font-family: -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Pretendard', sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  #stage {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+  }
+  /* 비디오 요소는 디코더 소스로만 사용. 보이지만 캔버스가 위에서 덮음. */
+  #flower {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    z-index: 1;
+  }
+  /* 실제 렌더링은 캔버스에서 — 시킹 결과를 매 프레임 직접 그려 어떤 인코딩이든 응답성 보장. */
+  #flower-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    display: block;
+    background: #000;
+    z-index: 2;
+  }
+
+  #cam-wrap {
+    position: absolute;
+    top: 20px;
+    right: 20px;
+    width: 260px;
+    aspect-ratio: 4 / 3;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 14px;
+    overflow: hidden;
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+    z-index: 3;
+  }
+  #cam, #overlay {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    transform: scaleX(-1);
+  }
+  #cam { object-fit: cover; }
+
+  #loader {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0, 0, 0, 0.9);
+    z-index: 10;
+    transition: opacity 0.7s ease;
+  }
+  #loader.hidden { opacity: 0; pointer-events: none; }
+  .panel {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 18px;
+    text-align: center;
+    padding: 40px;
+    max-width: 440px;
+  }
+  .panel h1 {
+    font-size: 28px;
+    font-weight: 500;
+    letter-spacing: 0.05em;
+  }
+  .panel p {
+    font-size: 14px;
+    line-height: 1.7;
+    color: rgba(255,255,255,0.65);
+  }
+  .panel .icon {
+    font-size: 56px;
+    margin-bottom: 4px;
+  }
+  button {
+    margin-top: 12px;
+    padding: 13px 32px;
+    background: linear-gradient(135deg, #ff8cba, #c97aff);
+    color: #fff;
+    border: none;
+    border-radius: 999px;
+    cursor: pointer;
+    font-size: 15px;
+    font-weight: 500;
+    letter-spacing: 0.04em;
+    transition: transform 0.2s, box-shadow 0.2s;
+    box-shadow: 0 4px 24px rgba(255, 140, 186, 0.35);
+  }
+  button:hover { transform: translateY(-1px); box-shadow: 0 6px 28px rgba(255, 140, 186, 0.5); }
+  button:active { transform: translateY(0); }
+  button:disabled { opacity: 0.6; cursor: wait; }
+
+</style>
+</head>
+<body>
+  <div id="stage">
+    <video id="flower" src="flower.mp4" muted playsinline preload="auto"></video>
+    <canvas id="flower-canvas"></canvas>
+
+    <div id="cam-wrap">
+      <video id="cam" autoplay muted playsinline></video>
+      <canvas id="overlay"></canvas>
+    </div>
+
+    <div id="loader">
+      <div class="panel">
+        <div class="icon">🌸</div>
+        <h1>손으로 피우는 꽃</h1>
+        <p>웹캠으로 손 모양을 인식해<br>꽃을 피우고 지웁니다.<br>시작하면 카메라 권한이 필요해요.</p>
+        <button id="start">시작하기</button>
+        <div id="err" style="display:none; margin-top:14px; padding:10px 14px; background:rgba(255,80,100,0.12); border:1px solid rgba(255,80,100,0.35); border-radius:10px; color:#ffb4be; font-size:12px; line-height:1.5; max-width:380px; word-break:break-word; text-align:left;"></div>
+      </div>
+    </div>
+  </div>
+
+<script>
+  // Surface ANY error to the on-screen error box so silent failures don't happen.
+  window.__showErr = (msg) => {
+    const el = document.getElementById('err');
+    if (!el) return;
+    el.style.display = 'block';
+    el.textContent = String(msg);
+    const btn = document.getElementById('start');
+    if (btn) { btn.disabled = false; btn.textContent = '다시 시도'; }
+  };
+  window.addEventListener('error', (e) => window.__showErr(`오류: ${e.message}`));
+  window.addEventListener('unhandledrejection', (e) =>
+    window.__showErr(`오류: ${e.reason && e.reason.message || e.reason}`)
+  );
+</script>
+<script type="module">
+const MP_VERSION = "0.10.35";
+const { HandLandmarker, FilesetResolver } =
+  await import(`https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VERSION}/vision_bundle.mjs`)
+    .catch(e => { window.__showErr(`MediaPipe 로딩 실패: ${e.message}`); throw e; });
+
+const flower        = document.getElementById('flower');
+const flowerCanvas  = document.getElementById('flower-canvas');
+const fctx          = flowerCanvas.getContext('2d');
+const cam           = document.getElementById('cam');
+const overlay       = document.getElementById('overlay');
+const ctx           = overlay.getContext('2d');
+const loader        = document.getElementById('loader');
+const startBtn      = document.getElementById('start');
+
+function sizeFlowerCanvas() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  flowerCanvas.width  = Math.round(window.innerWidth  * dpr);
+  flowerCanvas.height = Math.round(window.innerHeight * dpr);
+}
+sizeFlowerCanvas();
+window.addEventListener('resize', sizeFlowerCanvas);
+
+// 영상의 모든 프레임을 미리 ImageBitmap으로 캡쳐해 두어 시킹 의존성을 제거.
+let cachedFrames = []; // [{ t: number, bmp: ImageBitmap }] (t 오름차순)
+let videoDuration = 0;
+
+// 인접한 두 캐시 프레임을 알파 블렌딩으로 크로스페이드해 프레임 사이를 보간.
+function findSurroundingIndices(time) {
+  let lo = 0, hi = cachedFrames.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (cachedFrames[mid].t < time) lo = mid + 1;
+    else hi = mid;
+  }
+  // lo: t >= time 첫 인덱스. 양 끝에서는 동일 인덱스로 잠금.
+  const i2 = lo;
+  const i1 = Math.max(0, lo - 1);
+  return [i1, i2];
+}
+
+function coverGeometry(sw, sh) {
+  const cw = flowerCanvas.width, ch = flowerCanvas.height;
+  const cr = cw / ch, vr = sw / sh;
+  if (cr > vr) {
+    const dh = cw / vr;
+    return { dx: 0, dy: (ch - dh) / 2, dw: cw, dh };
+  }
+  const dw = ch * vr;
+  return { dx: (cw - dw) / 2, dy: 0, dw, dh: ch };
+}
+
+function drawFlowerToCanvas() {
+  if (cachedFrames.length === 0) {
+    // 캡처 진행 중이면 비디오의 현재 디코드된 프레임을 임시로 표시.
+    if (flower.videoWidth) {
+      const g = coverGeometry(flower.videoWidth, flower.videoHeight);
+      try { fctx.drawImage(flower, g.dx, g.dy, g.dw, g.dh); } catch (e) {}
+    }
+    return;
+  }
+
+  const dur = videoDuration || cachedFrames[cachedFrames.length - 1].t || 1;
+  const target = dur * (1 - smoothedOpenness);
+  const [i1, i2] = findSurroundingIndices(target);
+  const f1 = cachedFrames[i1];
+  const f2 = cachedFrames[i2];
+
+  let alpha = 0;
+  if (i1 !== i2) {
+    const span = f2.t - f1.t;
+    if (span > 1e-6) {
+      alpha = (target - f1.t) / span;
+      if (alpha < 0) alpha = 0; else if (alpha > 1) alpha = 1;
+    }
+  }
+
+  const g = coverGeometry(f1.bmp.width, f1.bmp.height);
+  fctx.globalAlpha = 1;
+  fctx.drawImage(f1.bmp, g.dx, g.dy, g.dw, g.dh);
+  if (i1 !== i2 && alpha > 0.001) {
+    fctx.globalAlpha = alpha;
+    fctx.drawImage(f2.bmp, g.dx, g.dy, g.dw, g.dh);
+    fctx.globalAlpha = 1;
+  }
+}
+
+// 영상을 한 번 처음부터 끝까지 재생하면서 프레임을 ImageBitmap으로 저장.
+async function captureFrames(onProgress) {
+  flower.muted = true;
+  flower.playbackRate = 1.0;
+  flower.currentTime = 0;
+  videoDuration = flower.duration || 0;
+
+  // 메모리/속도 보호: 캡쳐 해상도를 1280×720 이하로 다운샘플.
+  const maxW = 1280, maxH = 720;
+  const scale = Math.min(
+    maxW / (flower.videoWidth  || maxW),
+    maxH / (flower.videoHeight || maxH),
+    1
+  );
+  const targetW = Math.max(1, Math.round((flower.videoWidth  || maxW) * scale));
+  const targetH = Math.max(1, Math.round((flower.videoHeight || maxH) * scale));
+
+  // 모든 디코드 프레임을 캡처해 가장 세밀한 컷을 확보.
+  let lastCapTime = -Infinity;
+  let ended = false;
+
+  return new Promise((resolve, reject) => {
+    const safety = setTimeout(() => { ended = true; resolve(); },
+      ((videoDuration || 8) + 6) * 1000);
+
+    const finish = () => {
+      clearTimeout(safety);
+      try { flower.pause(); } catch (e) {}
+      resolve();
+    };
+    flower.addEventListener('ended', () => {
+      ended = true;
+      setTimeout(finish, 100);
+    }, { once: true });
+
+    const captureOnce = async () => {
+      if (flower.readyState < 2) return;
+      const t = flower.currentTime;
+      // 정확히 같은 currentTime이면 동일 프레임이므로 스킵 (rAF 폴백 시 중복 방지).
+      if (t === lastCapTime) return;
+      try {
+        const bmp = await createImageBitmap(flower, {
+          resizeWidth: targetW,
+          resizeHeight: targetH,
+          resizeQuality: 'high'
+        });
+        cachedFrames.push({ t, bmp });
+        lastCapTime = t;
+        if (onProgress && videoDuration) {
+          onProgress(Math.min(1, t / videoDuration));
+        }
+      } catch (e) { /* skip frame on error */ }
+    };
+
+    if ('requestVideoFrameCallback' in flower) {
+      const onVF = async () => {
+        await captureOnce();
+        if (!ended) flower.requestVideoFrameCallback(onVF);
+      };
+      flower.requestVideoFrameCallback(onVF);
+    } else {
+      const tick = async () => {
+        await captureOnce();
+        if (!ended) requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    }
+
+    flower.play().catch(e => { clearTimeout(safety); reject(e); });
+  });
+}
+
+let handLandmarker = null;
+let lastFrameTime  = performance.now();
+// 손이 펴진 정도 0(주먹) ~ 1(완전히 폄). 시작 상태는 봉우리(=주먹).
+let smoothedOpenness = 0;
+
+const HAND_CONNECTIONS = [
+  [0,1],[1,2],[2,3],[3,4],
+  [0,5],[5,6],[6,7],[7,8],
+  [5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],
+  [13,17],[17,18],[18,19],[19,20],
+  [0,17]
+];
+
+// 손 → 꽃 동기화 응답성. 클수록 손과 더 "한 몸"처럼 즉각 반응.
+const SMOOTH_RATE = 14;
+
+async function start() {
+  startBtn.disabled = true;
+  startBtn.textContent = '준비 중...';
+
+  try {
+    const vision = await FilesetResolver.forVisionTasks(
+      `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VERSION}/wasm`
+    );
+    const modelPath =
+      "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+    try {
+      handLandmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: modelPath, delegate: "GPU" },
+        runningMode: "VIDEO",
+        numHands: 1
+      });
+    } catch (gpuErr) {
+      console.warn("GPU delegate 실패, CPU로 폴백:", gpuErr);
+      handLandmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: modelPath, delegate: "CPU" },
+        runningMode: "VIDEO",
+        numHands: 1
+      });
+    }
+  } catch (e) {
+    console.error(e);
+    window.__showErr(`손 인식 모델 로딩 실패: ${e.message || e}`);
+    return;
+  }
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
+      audio: false
+    });
+    cam.srcObject = stream;
+    await new Promise(res => {
+      if (cam.readyState >= 2) res();
+      else cam.onloadedmetadata = () => res();
+    });
+    overlay.width  = cam.videoWidth;
+    overlay.height = cam.videoHeight;
+  } catch (e) {
+    console.error(e);
+    window.__showErr(`카메라 접근이 거부되었습니다: ${e.message || e}`);
+    return;
+  }
+
+  flower.muted = true;
+  await new Promise(res => {
+    if (flower.readyState >= 2) res();
+    else flower.addEventListener('loadeddata', () => res(), { once: true });
+  });
+
+  // 영상 프레임을 모두 캡처. 시킹 의존성을 제거하기 위함.
+  const panel  = loader.querySelector('.panel');
+  const titleEl = panel ? panel.querySelector('h1') : null;
+  const descEl  = panel ? panel.querySelector('p')  : null;
+  if (titleEl) titleEl.textContent = '영상 준비 중...';
+  if (descEl)  descEl.textContent  = '꽃 영상을 미리 디코드하고 있어요. 잠시만요.';
+
+  try {
+    await captureFrames(p => {
+      if (descEl) descEl.textContent = `영상 준비 중... ${Math.round(p * 100)}%`;
+    });
+  } catch (e) {
+    window.__showErr(`영상 준비 실패: ${e.message || e}. 새로고침 후 다시 시도해주세요.`);
+    return;
+  }
+
+  if (cachedFrames.length === 0) {
+    window.__showErr('영상에서 프레임을 얻지 못했어요. 새로고침 후 다시 시도해주세요.');
+    return;
+  }
+
+  // 캡처 끝났으면 비디오 요소는 더 이상 필요 없음 — 캔버스만 사용.
+  flower.style.display = 'none';
+  drawFlowerToCanvas(); // 초기 봉우리 표시
+
+  loader.classList.add('hidden');
+  lastFrameTime = performance.now();
+  loop();
+}
+
+startBtn.addEventListener('click', start);
+
+// 손이 펴진 정도를 0~1로 측정.
+// 손목(0) 기준으로 검지 MCP(5)까지 거리를 손바닥 스케일로 삼고,
+// 네 손가락 끝(8,12,16,20)이 그 스케일의 몇 배 떨어져 있는지의 평균.
+// 주먹일 땐 손끝이 손목과 거의 같은 거리(~1), 완전히 펴면 ~2.8.
+function measureOpenness(lm) {
+  const wrist = lm[0];
+  const scale = Math.hypot(lm[5].x - wrist.x, lm[5].y - wrist.y);
+  if (scale < 1e-4) return 0;
+  const tips = [8, 12, 16, 20];
+  let sum = 0;
+  for (const i of tips) {
+    sum += Math.hypot(lm[i].x - wrist.x, lm[i].y - wrist.y) / scale;
+  }
+  const avg = sum / tips.length;
+  const t = (avg - 1.15) / (2.75 - 1.15);
+  return Math.max(0, Math.min(1, t));
+}
+
+function drawHand(lm, openness) {
+  ctx.clearRect(0, 0, overlay.width, overlay.height);
+  // 파랑(주먹) → 분홍(폄) 보간.
+  const r = Math.round(155 + (255 - 155) * openness);
+  const g = Math.round(184 + (155 - 184) * openness);
+  const b = Math.round(255 + (187 - 255) * openness);
+  const color = `rgb(${r}, ${g}, ${b})`;
+
+  ctx.strokeStyle = color;
+  ctx.fillStyle   = color;
+  ctx.lineWidth   = 3;
+  ctx.lineCap     = 'round';
+  ctx.lineJoin    = 'round';
+
+  ctx.beginPath();
+  for (const [a, c] of HAND_CONNECTIONS) {
+    ctx.moveTo(lm[a].x * overlay.width, lm[a].y * overlay.height);
+    ctx.lineTo(lm[c].x * overlay.width, lm[c].y * overlay.height);
+  }
+  ctx.stroke();
+
+  for (const p of lm) {
+    ctx.beginPath();
+    ctx.arc(p.x * overlay.width, p.y * overlay.height, 4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function loop() {
+  const now = performance.now();
+  const dt  = (now - lastFrameTime) / 1000;
+  lastFrameTime = now;
+
+  if (handLandmarker && cam.readyState >= 2) {
+    const result = handLandmarker.detectForVideo(cam, now);
+    if (result.landmarks && result.landmarks.length > 0) {
+      const raw = measureOpenness(result.landmarks[0]);
+      // 지수 감쇠 스무딩: 노이즈만 살짝 걷어내고 손 움직임을 즉각 추종.
+      const k = 1 - Math.exp(-SMOOTH_RATE * dt);
+      smoothedOpenness += (raw - smoothedOpenness) * k;
+      drawHand(result.landmarks[0], smoothedOpenness);
+    } else {
+      // 손이 없으면 현재 상태를 동결(꽃이 그 자리에서 멈춤).
+      ctx.clearRect(0, 0, overlay.width, overlay.height);
+    }
+  }
+
+  drawFlowerToCanvas();
+
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
